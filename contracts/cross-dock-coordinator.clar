@@ -1,243 +1,341 @@
-;; Cross-Dock Coordinator Contract
-;; Manages shipment routing, facility coordination, and inter-facility settlements
+;; Cross-Dock Coordinator Smart Contract
+;; Manages shipments, routes, facility utilization, and inter-facility payments
 
-;; Error constants
-(define-constant ERR_UNAUTHORIZED (err u100))
-(define-constant ERR_NOT_FOUND (err u101))
-(define-constant ERR_INVALID (err u102))
-(define-constant ERR_INSUFFICIENT_FUNDS (err u103))
-(define-constant ERR_CAPACITY_EXCEEDED (err u104))
-(define-constant ERR_ALREADY_PROCESSED (err u105))
+;; Constants
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-already-exists (err u102))
+(define-constant err-invalid-status (err u103))
+(define-constant err-insufficient-balance (err u104))
+(define-constant err-unauthorized (err u105))
+(define-constant err-invalid-capacity (err u106))
+(define-constant err-facility-full (err u107))
 
-;; Data variables
-(define-data-var facility-count uint u0)
-(define-data-var shipment-count uint u0)
+;; Shipment status constants
+(define-constant status-pending u0)
+(define-constant status-in-transit u1)
+(define-constant status-at-facility u2)
+(define-constant status-completed u3)
+(define-constant status-cancelled u4)
 
-;; Contract admin
-(define-constant contract-admin tx-sender)
+;; Data Variables
+(define-data-var shipment-counter uint u0)
+(define-data-var facility-counter uint u0)
+(define-data-var total-fees-collected uint u0)
 
-;; Cross-dock facilities
-(define-map facilities
-  { facility-id: uint }
-  {
-    operator: principal,
-    name: (string-ascii 100),
-    location: (string-ascii 100),
-    capacity: uint,
-    current-load: uint,
-    handling-fee: uint,
-    is-active: bool,
-    total-processed: uint
-  }
-)
-
-;; Shipments
+;; Data Maps
 (define-map shipments
-  { shipment-id: uint }
-  {
-    shipper: principal,
-    origin-facility: uint,
-    destination-facility: uint,
-    weight: uint,
-    status: (string-ascii 20),
-    handling-cost: uint,
-    created-at: uint,
-    completed-at: (optional uint)
-  }
+    uint
+    {
+        origin: principal,
+        destination: principal,
+        current-facility: (optional uint),
+        status: uint,
+        weight: uint,
+        created-at: uint,
+        completed-at: (optional uint),
+        fee: uint
+    }
 )
 
-;; Inter-facility settlements
-(define-map settlements
-  { shipment-id: uint }
-  {
-    amount: uint,
-    from-facility: uint,
-    to-facility: uint,
-    paid: bool
-  }
+(define-map facilities
+    uint
+    {
+        operator: principal,
+        name: (string-ascii 50),
+        max-capacity: uint,
+        current-utilization: uint,
+        total-handled: uint,
+        fee-per-unit: uint,
+        earnings: uint,
+        location: (string-ascii 100),
+        active: bool
+    }
+)
+
+(define-map facility-shipments
+    {facility-id: uint, shipment-id: uint}
+    {
+        arrival-time: uint,
+        departure-time: (optional uint),
+        handling-fee: uint
+    }
+)
+
+(define-map operator-facilities
+    principal
+    (list 100 uint)
+)
+
+(define-map shipper-shipments
+    principal
+    (list 100 uint)
+)
+
+;; Private Functions
+(define-private (calculate-fee (weight uint) (fee-per-unit uint))
+    (* weight fee-per-unit)
+)
+
+(define-private (is-facility-operator (facility-id uint) (operator principal))
+    (match (map-get? facilities facility-id)
+        facility (is-eq (get operator facility) operator)
+        false
+    )
+)
+
+;; Public Functions
+
+;; Register a new cross-dock facility
+(define-public (register-facility (name (string-ascii 50)) (max-capacity uint) (fee-per-unit uint) (location (string-ascii 100)))
+    (let
+        (
+            (facility-id (+ (var-get facility-counter) u1))
+        )
+        (asserts! (> max-capacity u0) err-invalid-capacity)
+        (map-set facilities facility-id
+            {
+                operator: tx-sender,
+                name: name,
+                max-capacity: max-capacity,
+                current-utilization: u0,
+                total-handled: u0,
+                fee-per-unit: fee-per-unit,
+                earnings: u0,
+                location: location,
+                active: true
+            }
+        )
+        (var-set facility-counter facility-id)
+        (map-set operator-facilities tx-sender
+            (unwrap! (as-max-len? (append (default-to (list) (map-get? operator-facilities tx-sender)) facility-id) u100) err-already-exists)
+        )
+        (ok facility-id)
+    )
+)
+
+;; Register a new shipment
+(define-public (register-shipment (destination principal) (weight uint))
+    (let
+        (
+            (shipment-id (+ (var-get shipment-counter) u1))
+        )
+        (asserts! (> weight u0) err-invalid-capacity)
+        (map-set shipments shipment-id
+            {
+                origin: tx-sender,
+                destination: destination,
+                current-facility: none,
+                status: status-pending,
+                weight: weight,
+                created-at: stacks-block-height,
+                completed-at: none,
+                fee: u0
+            }
+        )
+        (var-set shipment-counter shipment-id)
+        (map-set shipper-shipments tx-sender
+            (unwrap! (as-max-len? (append (default-to (list) (map-get? shipper-shipments tx-sender)) shipment-id) u100) err-already-exists)
+        )
+        (ok shipment-id)
+    )
+)
+
+;; Assign shipment to cross-dock facility
+(define-public (assign-to-facility (shipment-id uint) (facility-id uint))
+    (let
+        (
+            (shipment (unwrap! (map-get? shipments shipment-id) err-not-found))
+            (facility (unwrap! (map-get? facilities facility-id) err-not-found))
+            (handling-fee (calculate-fee (get weight shipment) (get fee-per-unit facility)))
+        )
+        (asserts! (is-eq (get origin shipment) tx-sender) err-unauthorized)
+        (asserts! (is-eq (get status shipment) status-pending) err-invalid-status)
+        (asserts! (get active facility) err-invalid-status)
+        (asserts! (< (get current-utilization facility) (get max-capacity facility)) err-facility-full)
+        
+        ;; Update shipment
+        (map-set shipments shipment-id
+            (merge shipment {
+                current-facility: (some facility-id),
+                status: status-in-transit,
+                fee: handling-fee
+            })
+        )
+        
+        ;; Update facility utilization
+        (map-set facilities facility-id
+            (merge facility {
+                current-utilization: (+ (get current-utilization facility) (get weight shipment))
+            })
+        )
+        
+        ;; Record facility-shipment relationship
+        (map-set facility-shipments
+            {facility-id: facility-id, shipment-id: shipment-id}
+            {
+                arrival-time: stacks-block-height,
+                departure-time: none,
+                handling-fee: handling-fee
+            }
+        )
+        
+        (ok true)
+    )
+)
+
+;; Mark shipment as arrived at facility
+(define-public (arrive-at-facility (shipment-id uint) (facility-id uint))
+    (let
+        (
+            (shipment (unwrap! (map-get? shipments shipment-id) err-not-found))
+            (facility (unwrap! (map-get? facilities facility-id) err-not-found))
+        )
+        (asserts! (is-facility-operator facility-id tx-sender) err-unauthorized)
+        (asserts! (is-eq (get status shipment) status-in-transit) err-invalid-status)
+        (asserts! (is-eq (get current-facility shipment) (some facility-id)) err-invalid-status)
+        
+        (map-set shipments shipment-id
+            (merge shipment {status: status-at-facility})
+        )
+        
+        (ok true)
+    )
+)
+
+;; Process shipment departure from facility
+(define-public (depart-from-facility (shipment-id uint) (facility-id uint))
+    (let
+        (
+            (shipment (unwrap! (map-get? shipments shipment-id) err-not-found))
+            (facility (unwrap! (map-get? facilities facility-id) err-not-found))
+            (facility-shipment (unwrap! (map-get? facility-shipments {facility-id: facility-id, shipment-id: shipment-id}) err-not-found))
+        )
+        (asserts! (is-facility-operator facility-id tx-sender) err-unauthorized)
+        (asserts! (is-eq (get status shipment) status-at-facility) err-invalid-status)
+        
+        ;; Update facility-shipment record
+        (map-set facility-shipments
+            {facility-id: facility-id, shipment-id: shipment-id}
+            (merge facility-shipment {departure-time: (some stacks-block-height)})
+        )
+        
+        ;; Update facility stats
+        (map-set facilities facility-id
+            (merge facility {
+                current-utilization: (- (get current-utilization facility) (get weight shipment)),
+                total-handled: (+ (get total-handled facility) u1),
+                earnings: (+ (get earnings facility) (get handling-fee facility-shipment))
+            })
+        )
+        
+        ;; Update shipment status
+        (map-set shipments shipment-id
+            (merge shipment {
+                status: status-completed,
+                completed-at: (some stacks-block-height),
+                current-facility: none
+            })
+        )
+        
+        (var-set total-fees-collected (+ (var-get total-fees-collected) (get handling-fee facility-shipment)))
+        
+        (ok true)
+    )
+)
+
+;; Update facility fee structure
+(define-public (update-facility-fee (facility-id uint) (new-fee-per-unit uint))
+    (let
+        (
+            (facility (unwrap! (map-get? facilities facility-id) err-not-found))
+        )
+        (asserts! (is-facility-operator facility-id tx-sender) err-unauthorized)
+        
+        (map-set facilities facility-id
+            (merge facility {fee-per-unit: new-fee-per-unit})
+        )
+        
+        (ok true)
+    )
+)
+
+;; Toggle facility active status
+(define-public (toggle-facility-status (facility-id uint))
+    (let
+        (
+            (facility (unwrap! (map-get? facilities facility-id) err-not-found))
+        )
+        (asserts! (is-facility-operator facility-id tx-sender) err-unauthorized)
+        
+        (map-set facilities facility-id
+            (merge facility {active: (not (get active facility))})
+        )
+        
+        (ok true)
+    )
+)
+
+;; Cancel shipment
+(define-public (cancel-shipment (shipment-id uint))
+    (let
+        (
+            (shipment (unwrap! (map-get? shipments shipment-id) err-not-found))
+        )
+        (asserts! (is-eq (get origin shipment) tx-sender) err-unauthorized)
+        (asserts! (or (is-eq (get status shipment) status-pending) (is-eq (get status shipment) status-in-transit)) err-invalid-status)
+        
+        (map-set shipments shipment-id
+            (merge shipment {status: status-cancelled})
+        )
+        
+        (ok true)
+    )
 )
 
 ;; Read-only functions
-(define-read-only (get-facility (facility-id uint))
-  (map-get? facilities { facility-id: facility-id })
-)
 
 (define-read-only (get-shipment (shipment-id uint))
-  (map-get? shipments { shipment-id: shipment-id })
+    (ok (map-get? shipments shipment-id))
 )
 
-(define-read-only (get-settlement (shipment-id uint))
-  (map-get? settlements { shipment-id: shipment-id })
+(define-read-only (get-facility (facility-id uint))
+    (ok (map-get? facilities facility-id))
 )
 
-(define-read-only (get-facility-count) (ok (var-get facility-count)))
-(define-read-only (get-shipment-count) (ok (var-get shipment-count)))
-
-(define-read-only (get-facility-utilization (facility-id uint))
-  (match (get-facility facility-id)
-    fac (ok (/ (* (get current-load fac) u100) (get capacity fac)))
-    (err ERR_NOT_FOUND)
-  )
+(define-read-only (get-facility-shipment (facility-id uint) (shipment-id uint))
+    (ok (map-get? facility-shipments {facility-id: facility-id, shipment-id: shipment-id}))
 )
 
-;; Public functions
-
-;; Register a cross-dock facility
-(define-public (register-facility
-  (name (string-ascii 100))
-  (location (string-ascii 100))
-  (capacity uint)
-  (handling-fee uint)
-)
-  (let ((new-id (+ (var-get facility-count) u1)))
-    (asserts! (> capacity u0) ERR_INVALID)
-    (map-set facilities { facility-id: new-id }
-      { operator: tx-sender,
-        name: name,
-        location: location,
-        capacity: capacity,
-        current-load: u0,
-        handling-fee: handling-fee,
-        is-active: true,
-        total-processed: u0 })
-    (var-set facility-count new-id)
-    (ok new-id)
-  )
+(define-read-only (get-operator-facilities (operator principal))
+    (ok (map-get? operator-facilities operator))
 )
 
-;; Create shipment through cross-dock network
-(define-public (create-shipment
-  (origin-facility uint)
-  (destination-facility uint)
-  (weight uint)
-)
-  (let (
-        (origin (unwrap! (get-facility origin-facility) ERR_NOT_FOUND))
-        (dest (unwrap! (get-facility destination-facility) ERR_NOT_FOUND))
-        (new-ship-id (+ (var-get shipment-count) u1))
-        (total-cost (+ (get handling-fee origin) (get handling-fee dest)))
-      )
-    (asserts! (> weight u0) ERR_INVALID)
-    (asserts! (get is-active origin) ERR_INVALID)
-    (asserts! (get is-active dest) ERR_INVALID)
-    (asserts! (<= (+ (get current-load origin) weight) (get capacity origin)) ERR_CAPACITY_EXCEEDED)
-    (map-set shipments { shipment-id: new-ship-id }
-      { shipper: tx-sender,
-        origin-facility: origin-facility,
-        destination-facility: destination-facility,
-        weight: weight,
-        status: "created",
-        handling-cost: total-cost,
-        created-at: stacks-block-height,
-        completed-at: none })
-    (map-set settlements { shipment-id: new-ship-id }
-      { amount: total-cost,
-        from-facility: origin-facility,
-        to-facility: destination-facility,
-        paid: false })
-    (map-set facilities { facility-id: origin-facility }
-      (merge origin { current-load: (+ (get current-load origin) weight) }))
-    (var-set shipment-count new-ship-id)
-    (ok new-ship-id)
-  )
+(define-read-only (get-shipper-shipments (shipper principal))
+    (ok (map-get? shipper-shipments shipper))
 )
 
-;; Process shipment (move through facility)
-(define-public (process-shipment (shipment-id uint) (new-status (string-ascii 20)))
-  (let ((ship (unwrap! (get-shipment shipment-id) ERR_NOT_FOUND)))
-    (asserts! (is-eq tx-sender (get shipper ship)) ERR_UNAUTHORIZED)
-    (map-set shipments { shipment-id: shipment-id }
-      (merge ship { status: new-status }))
-    (ok true)
-  )
+(define-read-only (get-total-shipments)
+    (ok (var-get shipment-counter))
 )
 
-;; Complete shipment
-(define-public (complete-shipment (shipment-id uint))
-  (let (
-        (ship (unwrap! (get-shipment shipment-id) ERR_NOT_FOUND))
-        (origin (unwrap! (get-facility (get origin-facility ship)) ERR_NOT_FOUND))
-        (dest (unwrap! (get-facility (get destination-facility ship)) ERR_NOT_FOUND))
-      )
-    (asserts! (is-eq tx-sender (get shipper ship)) ERR_UNAUTHORIZED)
-    (map-set shipments { shipment-id: shipment-id }
-      (merge ship { status: "completed", completed-at: (some stacks-block-height) }))
-    (map-set facilities { facility-id: (get origin-facility ship) }
-      (merge origin { 
-        current-load: (- (get current-load origin) (get weight ship)),
-        total-processed: (+ (get total-processed origin) u1)
-      }))
-    (map-set facilities { facility-id: (get destination-facility ship) }
-      (merge dest { total-processed: (+ (get total-processed dest) u1) }))
-    (ok true)
-  )
+(define-read-only (get-total-facilities)
+    (ok (var-get facility-counter))
 )
 
-;; Settle payment between facilities
-(define-public (settle-payment (shipment-id uint))
-  (let (
-        (settle (unwrap! (get-settlement shipment-id) ERR_NOT_FOUND))
-        (ship (unwrap! (get-shipment shipment-id) ERR_NOT_FOUND))
-        (origin-fac (unwrap! (get-facility (get from-facility settle)) ERR_NOT_FOUND))
-        (dest-fac (unwrap! (get-facility (get to-facility settle)) ERR_NOT_FOUND))
-      )
-    (asserts! (is-eq tx-sender (get shipper ship)) ERR_UNAUTHORIZED)
-    (asserts! (not (get paid settle)) ERR_ALREADY_PROCESSED)
-    (unwrap! (stx-transfer? (get amount settle) tx-sender (get operator origin-fac)) ERR_INSUFFICIENT_FUNDS)
-    (unwrap! (stx-transfer? (get handling-fee dest-fac) tx-sender (get operator dest-fac)) ERR_INSUFFICIENT_FUNDS)
-    (map-set settlements { shipment-id: shipment-id }
-      (merge settle { paid: true }))
-    (ok true)
-  )
+(define-read-only (get-total-fees-collected)
+    (ok (var-get total-fees-collected))
 )
 
-;; Update facility capacity
-(define-public (update-facility-capacity (facility-id uint) (new-capacity uint))
-  (let ((fac (unwrap! (get-facility facility-id) ERR_NOT_FOUND)))
-    (asserts! (is-eq tx-sender (get operator fac)) ERR_UNAUTHORIZED)
-    (asserts! (> new-capacity u0) ERR_INVALID)
-    (map-set facilities { facility-id: facility-id }
-      (merge fac { capacity: new-capacity }))
-    (ok true)
-  )
+(define-read-only (get-facility-utilization-rate (facility-id uint))
+    (match (map-get? facilities facility-id)
+        facility
+            (if (> (get max-capacity facility) u0)
+                (ok (/ (* (get current-utilization facility) u100) (get max-capacity facility)))
+                (ok u0)
+            )
+        err-not-found
+    )
 )
-
-;; Toggle facility status
-(define-public (toggle-facility (facility-id uint) (active bool))
-  (let ((fac (unwrap! (get-facility facility-id) ERR_NOT_FOUND)))
-    (asserts! (is-eq tx-sender (get operator fac)) ERR_UNAUTHORIZED)
-    (map-set facilities { facility-id: facility-id }
-      (merge fac { is-active: active }))
-    (ok true)
-  )
-)
-
-;; title: cross-dock-coordinator
-;; version:
-;; summary:
-;; description:
-
-;; traits
-;;
-
-;; token definitions
-;;
-
-;; constants
-;;
-
-;; data vars
-;;
-
-;; data maps
-;;
-
-;; public functions
-;;
-
-;; read only functions
-;;
-
-;; private functions
-;;
 

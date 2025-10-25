@@ -8,7 +8,7 @@ requirements = []
 [contracts.cross-dock-coordinator]
 path = 'contracts/cross-dock-coordinator.clar'
 clarity_version = 3
-epoch = 3.1
+epoch = 3.0
 [repl.analysis]
 passes = ['check_checker']
 
